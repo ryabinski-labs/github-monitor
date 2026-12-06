@@ -223,6 +223,8 @@ When repos are skipped, the **Repos** count says how many and why on hover. Set 
 - **Auto merge** — counts passing PRs (with completed checks) down for 15s, then merges
 - **Auto rerun** — off by default. A run that failed (`failure` or `timed_out`) on its first attempt in the last 2 hours gets its failed jobs rerun once. It covers failing PRs, failed CI runs and failed CD runs. If the rerun fails too, the run is not retried again: its card shows **Failed after rerun** and the inbox, toast and browser notification raise one alert. Cancelled runs and `startup_failure` are left alone, since a rerun can't fix them. The setting is saved server-side in `.cache/auto-rerun.json`. Reruns happen during dashboard scans, so they need the dashboard open with auto refresh on.
 
+**CD** and **Runners** start on. Turning either off is saved in the browser and survives a restart.
+
 ## API
 
 ```text
