@@ -68,6 +68,11 @@ const state = {
   filter: persisted.filter || "",
   theme: persisted.theme === "light" ? "light" : "dark",
   notifications: persisted.notifications !== false,
+  // CD and runner scans are expensive, but that is the operator's call. These
+  // default to on and an explicit off is saved, so a browser that restores its
+  // own copy of a checkbox can never turn either scan off behind their back.
+  includeCd: persisted.includeCd !== false,
+  includeRunners: persisted.includeRunners !== false,
   owners: Array.isArray(persisted.owners) ? persisted.owners.filter((value) => typeof value === "string" && value.trim()) : [],
   accounts: [],
   ownerPickerOpen: false,
@@ -635,6 +640,8 @@ function persist() {
         theme: state.theme,
         autoMerge: state.autoMerge,
         notifications: state.notifications,
+        includeCd: state.includeCd,
+        includeRunners: state.includeRunners,
         owners: state.owners
       })
     );
@@ -4002,8 +4009,16 @@ els.theme.addEventListener("change", () => {
   applyTheme(els.theme.value);
   persist();
 });
-els.includeCd.addEventListener("change", refresh);
-els.includeRunners.addEventListener("change", refresh);
+els.includeCd.addEventListener("change", () => {
+  state.includeCd = els.includeCd.checked;
+  persist();
+  refresh();
+});
+els.includeRunners.addEventListener("change", () => {
+  state.includeRunners = els.includeRunners.checked;
+  persist();
+  refresh();
+});
 els.autoRefresh.addEventListener("change", () => {
   if (els.autoRefresh.checked && state.data) {
     scheduleAutoRefresh(state.data);
@@ -4249,6 +4264,15 @@ document.addEventListener("keydown", (event) => {
 
 /* —— restore persisted state into the form —— */
 els.filter.value = state.filter;
+// A browser restores form controls from its own session state on reload and
+// session restore, so a checkbox can come back unchecked even though the page
+// says checked. The saved setting is the only truth for these two.
+els.includeCd.checked = state.includeCd;
+els.includeRunners.checked = state.includeRunners;
+window.addEventListener("pageshow", () => {
+  els.includeCd.checked = state.includeCd;
+  els.includeRunners.checked = state.includeRunners;
+});
 // A filter survives a reload in localStorage. Announce it before the first
 // fetch lands, so the page is never briefly filtered-but-unmarked.
 syncFilterUI();

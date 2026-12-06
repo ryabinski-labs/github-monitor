@@ -20,6 +20,8 @@ This project follows [Semantic Versioning](https://semver.org/) where practical.
 
 ### Fixed
 
+- **CD and Runners keep the setting you chose.** Both chips started on, but an explicit off lived only in the open page. Browsers restore form controls from their own session state on reload and session restore, so a browser restart could bring CD, Runners — or both — back unchecked without the operator touching them, silently dropping those scans from every request. The two choices are now saved with the other view settings, applied before the first scan, and re-asserted after a browser restore. A settings blob written before this change still starts both on, and an explicit off stays off.
+
 - **Auto merge now defaults off.** The README and security model already promised an explicit opt-in, but a fresh server and a fresh dashboard both turned auto merge on for all accounts. Both defaults now start off; enabling it is a deliberate action, and a saved *on* still survives a restart.
 - **Closing a PR requires a reason.** The API rejects a blank reason, the dashboard prompts for one before it sends anything, and the reason plus `DASHBOARD_OPERATOR` is posted as a PR comment before the close. The comment is the durable attribution; the GitHub timeline actor is the App/PAT.
 - **Least-privilege App setup.** The GitHub App guide now recommends selected repositories and only the write permissions the views use. `Administration: write` is not required.

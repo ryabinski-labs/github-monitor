@@ -1,8 +1,10 @@
-// CD, Runners and Auto (refresh) start on for a fresh dashboard and reset to on
-// every restart because they are deliberately not persisted. Auto merge now
-// starts off and Notify still starts on; both are persisted, so an explicit
-// choice has to survive a reload. That distinction is the point of the last
-// tests here.
+// CD, Runners and Auto (refresh) start on for a fresh dashboard. CD and Runners
+// remember an explicit off; Auto refresh is deliberately not persisted. Auto
+// merge starts off and Notify starts on, and both are persisted too, so an
+// explicit choice has to survive a reload. A browser also restores form
+// controls from its own session state on reload/session restore, which used to
+// put CD or Runners back unchecked without the operator touching them. The
+// saved setting wins over that restore, and the last tests pin it down.
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -141,9 +143,9 @@ test("the default switches reach the server on the first scan", { skip }, async 
   }
 });
 
-test("CD, Runners and Auto refresh reset to on after a restart, whatever was toggled before", { skip }, async () => {
-  // These three are intentionally not persisted, so a stored blob that predates
-  // this default -- or any blob at all -- must not hold them off.
+test("a stored blob without CD or Runners still starts them on", { skip }, async () => {
+  // Settings written by an older dashboard have no includeCd/includeRunners
+  // keys. They must fall back to on instead of reading as an opt-out.
   const { browser, page } = await openDashboard({
     storedSettings: { view: "fail", theme: "dark", autoMerge: true, notifications: true }
   });
@@ -151,6 +153,61 @@ test("CD, Runners and Auto refresh reset to on after a restart, whatever was tog
     for (const id of ["includeCd", "includeRunners", "autoRefresh"]) {
       assert.equal(await checked(page, id), true, `${id} should come back on`);
     }
+  } finally {
+    await browser.close();
+  }
+});
+
+test("an explicit CD or Runners opt-out survives a restart", { skip }, async () => {
+  // Off is a real choice once the operator makes it: it must survive a restart
+  // instead of being undone by the default.
+  const { browser, page, seen } = await openDashboard({
+    storedSettings: { view: "fail", theme: "dark", includeCd: false, includeRunners: false }
+  });
+  try {
+    assert.equal(await checked(page, "includeCd"), false, "CD stays off once turned off");
+    assert.equal(await checked(page, "includeRunners"), false, "Runners stay off once turned off");
+    await page.waitForFunction(() => document.querySelector("#account")?.textContent === "acme");
+    assert.match(seen.statusQueries[0], /includeCd=0/);
+    assert.match(seen.statusQueries[0], /includeRunners=0/);
+  } finally {
+    await browser.close();
+  }
+});
+
+test("turning CD or Runners off is saved to localStorage", { skip }, async () => {
+  const { browser, page, seen } = await openDashboard();
+  try {
+    const scannedOff = page.waitForResponse((response) => {
+      const url = new URL(response.url());
+      return url.pathname === "/api/status" &&
+        url.searchParams.get("includeCd") === "0" &&
+        url.searchParams.get("includeRunners") === "0";
+    });
+    await page.locator("#includeCd").uncheck();
+    await page.locator("#includeRunners").uncheck();
+    const stored = await page.evaluate(() => JSON.parse(localStorage.getItem("pr-deck:v1") || "{}"));
+    assert.equal(stored.includeCd, false);
+    assert.equal(stored.includeRunners, false);
+    await scannedOff;
+    assert.ok(seen.statusQueries.some((query) => query.includes("includeCd=0") && query.includes("includeRunners=0")));
+  } finally {
+    await browser.close();
+  }
+});
+
+test("a browser-restored checkbox cannot turn CD or Runners off", { skip }, async () => {
+  const { browser, page } = await openDashboard();
+  try {
+    // Simulate what a browser's form-state restore does: the DOM control ends
+    // up unchecked while the saved setting says on.
+    await page.evaluate(() => {
+      document.querySelector("#includeCd").checked = false;
+      document.querySelector("#includeRunners").checked = false;
+      window.dispatchEvent(new Event("pageshow"));
+    });
+    assert.equal(await checked(page, "includeCd"), true);
+    assert.equal(await checked(page, "includeRunners"), true);
   } finally {
     await browser.close();
   }
