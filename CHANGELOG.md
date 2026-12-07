@@ -20,6 +20,8 @@ This project follows [Semantic Versioning](https://semver.org/) where practical.
 
 ### Fixed
 
+- **`./start.sh restart` no longer reports a false failure after a recent start.** `restart` used `launchctl kickstart -k`, which is subject to the plist's 60-second `ThrottleInterval`: a restart issued within a minute of the last spawn had its replacement held until the interval lapsed, often past the 30-second health wait, so the command printed *The server did not answer within 30s* while the server came up seconds later. `start` and `restart` now replace the job with `bootout` + `bootstrap`, which starts immediately regardless of the throttle; the bootout SIGTERM also lets the server flush its conditional-request cache instead of being killed.
+
 - **CD and Runners keep the setting you chose.** Both chips started on, but an explicit off lived only in the open page. Browsers restore form controls from their own session state on reload and session restore, so a browser restart could bring CD, Runners — or both — back unchecked without the operator touching them, silently dropping those scans from every request. The two choices are now saved with the other view settings, applied before the first scan, and re-asserted after a browser restore. A settings blob written before this change still starts both on, and an explicit off stays off.
 
 - **Auto merge now defaults off.** The README and security model already promised an explicit opt-in, but a fresh server and a fresh dashboard both turned auto merge on for all accounts. Both defaults now start off; enabling it is a deliberate action, and a saved *on* still survives a restart.

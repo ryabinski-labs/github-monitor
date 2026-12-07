@@ -158,7 +158,12 @@ test("restart replaces the running process and waits for the new pid", async () 
   await first.run("start");
   const result = await first.run("restart");
   assert.equal(result.code, 0, result.stdout + result.stderr);
-  assert.match(await first.calls(), /^kickstart -k gui\/501\/com\.ryabinski\.github-monitor$/m);
+  // kickstart -k is subject to the plist's ThrottleInterval and can leave the
+  // replacement unstarted past the health wait; restart must replace the job.
+  const calls = (await first.calls()).trim().split("\n");
+  const bootout = calls.findIndex((call) => call.startsWith("bootout"));
+  assert.ok(bootout >= 0 && calls.slice(bootout).some((call) => call.startsWith("bootstrap")), calls.join("\n"));
+  assert.doesNotMatch(calls.join("\n"), /kickstart/);
   assert.match(result.stdout, /Serving .* \(pid 101\)/);
 });
 
