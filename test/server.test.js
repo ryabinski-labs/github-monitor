@@ -49,6 +49,9 @@ import {
   shouldCleanDependabotQueue,
   markAutoDismissedDependabotRuns,
   markAutoDismissedCancelledRuns,
+  DEFAULT_IGNORED_RUN_URLS,
+  parseIgnoredRunUrls,
+  markIgnoredRuns,
   hasFailedCiSignal,
   cleanupDependabotWorkload,
   runDependabotQueueScan,
@@ -447,6 +450,30 @@ test("AUTO_DISMISS_CANCELLED_RUNS=0 puts cancelled runs back in the actionable l
   assert.equal(markAutoDismissedCancelledRuns(runs, { enabled: false })[0].autoDismissed, undefined);
   assert.deepEqual(markAutoDismissedCancelledRuns(undefined, { enabled: true }), []);
   assert.deepEqual(markAutoDismissedCancelledRuns(null, { enabled: true }), []);
+});
+
+test("the known stuck runs are auto-dismissed without hiding live queued work", () => {
+  // A run GitHub leaves queued with no jobs cannot be cancelled or deleted by
+  // any token, including the Actions app token. It is not demand and not a
+  // failure anyone can act on; keep it out of the queue and the lists.
+  const phantom = "https://github.com/ryabinski-labs/aws_scripts/actions/runs/47900746375";
+  const live = "https://github.com/ryabinski-labs/aws_scripts/actions/runs/47909999999";
+  const extra = "https://github.com/acme/app/actions/runs/7";
+
+  assert.ok(DEFAULT_IGNORED_RUN_URLS.includes(phantom));
+  assert.ok(parseIgnoredRunUrls("").has(phantom));
+  assert.ok(parseIgnoredRunUrls(extra).has(phantom));
+  assert.ok(parseIgnoredRunUrls(extra).has(extra));
+
+  const marked = markIgnoredRuns([
+    { kind: "workflowRun", status: "queued", url: phantom },
+    { kind: "workflowRun", status: "queued", url: live }
+  ]);
+  assert.equal(marked[0].autoDismissed, true);
+  assert.equal(marked[0].autoDismissReason, "Stuck/outage run — auto-dismissed");
+  assert.equal(marked[1].autoDismissed, undefined);
+  assert.deepEqual(markIgnoredRuns(undefined), []);
+  assert.deepEqual(markIgnoredRuns(null), []);
 });
 
 test("refresh recommendations pause when GitHub API quota is low", () => {
