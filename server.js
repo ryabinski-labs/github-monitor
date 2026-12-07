@@ -1614,12 +1614,23 @@ function markAutoDismissedCancelledRuns(runs, { enabled = AUTO_DISMISS_CANCELLED
     : run));
 }
 
-const IGNORED_RUN_URLS = parseIgnoredRunUrls(process.env.IGNORED_RUN_URLS || "https://github.com/ryabinski-labs/echothread/actions/runs/31115181511");
+// Workflow runs GitHub leaves in a state no endpoint can cancel or delete: a
+// run object with no jobs and no check runs. They are kept out of the actionable
+// lists and the queue, but still reachable behind the dismissed bar's "Show".
+// Remove an entry once GitHub has purged the run.
+const DEFAULT_IGNORED_RUN_URLS = [
+  "https://github.com/ryabinski-labs/echothread/actions/runs/31115181511",
+  // 2026-12-07 GitHub Actions incident: queued since 19:29Z with 0 jobs. Even
+  // the Actions app token gets 409 on cancel and 403 on delete, so the only
+  // remaining fix is to keep it out of the actionable view.
+  "https://github.com/ryabinski-labs/aws_scripts/actions/runs/47900746375"
+];
+
+const IGNORED_RUN_URLS = parseIgnoredRunUrls(process.env.IGNORED_RUN_URLS || "");
 
 function parseIgnoredRunUrls(value) {
-  if (value == null) return new Set(["https://github.com/ryabinski-labs/echothread/actions/runs/31115181511"]);
-  const raw = Array.isArray(value) ? value : String(value).split(",");
-  const set = new Set(["https://github.com/ryabinski-labs/echothread/actions/runs/31115181511"]);
+  const raw = value == null ? [] : Array.isArray(value) ? value : String(value).split(",");
+  const set = new Set(DEFAULT_IGNORED_RUN_URLS);
   for (const item of raw) {
     const trimmed = String(item || "").trim();
     if (trimmed) set.add(trimmed);
@@ -6261,6 +6272,9 @@ export {
   listQueueRepos,
   queueRepoNames,
   toQueuedRun,
+  DEFAULT_IGNORED_RUN_URLS,
+  parseIgnoredRunUrls,
+  markIgnoredRuns,
   quotaSnapshot,
   QUEUE_RUN_STATUSES,
   QUEUE_PASS_DEADLINE_MS,

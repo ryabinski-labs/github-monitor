@@ -201,6 +201,7 @@ All optional except your chosen auth path. Set via environment or `.env`.
 | `DEPENDABOT_ALERTS_JOBS` | Parallelism for the vulnerability pass (default `2`; deliberately lower than the PR scan) |
 | `DEPENDABOT_ALERTS_DEADLINE_MS` | Ceiling for a cold vulnerability pass (default `30000`); past it the view marks the rest as not checked |
 | `AUTO_DISMISS_CANCELLED_RUNS` | Set to `0` to keep cancelled workflow runs in the actionable Failing CI and Failed CD lists (auto-dismissed by default) |
+| `IGNORED_RUN_URLS` | Extra comma-separated workflow-run URLs to auto-dismiss as stuck/outage debris; the built-in list covers known incident zombies |
 | `ETAG_CACHE_DISABLED` | Set to `1` to disable conditional-request caching (debugging) |
 
 ### Scan scope
