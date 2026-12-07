@@ -306,24 +306,24 @@ launch() {
     exit 1
   fi
 
-  if [ "$SVC_LOADED" = 1 ] && [ "$PLIST_CHANGED" = 1 ]; then
-    # launchd reads the plist when the job is bootstrapped, never after.
+  if [ "$SVC_LOADED" = 1 ] && [ -n "$SVC_PID" ] && [ "$PLIST_CHANGED" = 0 ] && [ "$mode" = start ]; then
+    green "✓ Already running (pid ${SVC_PID}) — ./start.sh restart to reload it."
+    wait_healthy
+    return
+  fi
+
+  if [ "$SVC_LOADED" = 1 ]; then
+    # Replace the job rather than respawning it in place. `kickstart -k` is
+    # subject to the plist's ThrottleInterval, so a restart issued within 60s
+    # of the last spawn can leave the replacement unstarted until the interval
+    # lapses -- longer than wait_healthy waits, which reported a failure for a
+    # server that then came up fine. bootout+bootstrap starts at once, and the
+    # bootout SIGTERM lets the server flush its cache before it exits. It is
+    # also the only way launchd re-reads an updated plist.
     old_pid="$SVC_PID"
     unload_agent
-    launchctl bootstrap "$DOMAIN" "$PLIST_DST"
-  elif [ "$SVC_LOADED" = 1 ] && [ -n "$SVC_PID" ]; then
-    if [ "$mode" = start ]; then
-      green "✓ Already running (pid ${SVC_PID}) — ./start.sh restart to reload it."
-      wait_healthy
-      return
-    fi
-    old_pid="$SVC_PID"
-    launchctl kickstart -k "$SERVICE"
-  elif [ "$SVC_LOADED" = 1 ]; then
-    launchctl kickstart "$SERVICE"
-  else
-    launchctl bootstrap "$DOMAIN" "$PLIST_DST"
   fi
+  launchctl bootstrap "$DOMAIN" "$PLIST_DST"
   wait_healthy "$old_pid"
 }
 
