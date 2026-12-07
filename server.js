@@ -385,6 +385,21 @@ const RUNNING_DEPLOYMENT_STATES = new Set(["queued", "pending", "in_progress"]);
 const SUCCESSFUL_DEPLOYMENT_STATES = new Set(["success"]);
 const AUTO_MERGE_DELAY_MS = 15 * 1000;
 const AUTO_MERGE_SCAN_MS = 60 * 1000;
+// A dashboard scan already holds the open pull requests auto merge needs. Reuse
+// that snapshot instead of re-running the GraphQL search every minute; it is the
+// expensive half of the loop and it duplicates a scan the browser just paid for.
+const AUTO_MERGE_SNAPSHOT_TTL_MS = 3 * 60 * 1000;
+// When quota is in "watch" the dashboard slows to >= 420s. Auto merge must not
+// keep a 60s scan cadence against the same bucket -- that is what kept the
+// account pinned near the low-water mark while the visible refresh looked slow.
+const AUTO_MERGE_WATCH_INTERVAL_MS = 5 * 60 * 1000;
+const DEPENDABOT_WATCH_INTERVAL_MS = 5 * 60 * 1000;
+// Two tabs refreshing at roughly the same time used to run two whole scans.
+// A scan is shared while in flight and reused for this long, so N tabs cost one.
+// Zero under the test runner: the suite hits /api/status many times against
+// different fetch stubs in one process, and a cross-test cache would serve one
+// test's fixture to another. The coalescing helper is tested with an explicit TTL.
+const STATUS_SCAN_COALESCE_MS = process.env.NODE_ENV === "test" ? 0 : 5 * 1000;
 const TRACE_CI_SLA_MS = 4 * 60 * 60 * 1000;
 // A merged PR does not flag for a missing CD run until this much time has
 // elapsed. CD is queued behind post-merge CI on the base branch, and a slow
@@ -904,7 +919,14 @@ function deserializeEtagCache(raw) {
   for (const entry of parsed.entries) {
     // An entry without an etag can never produce a 304, so it is dead weight.
     if (!entry || typeof entry.key !== "string" || typeof entry.etag !== "string" || !entry.etag) continue;
-    store.set(entry.key, { etag: entry.etag, body: entry.body, usedAt: Number(entry.usedAt) || 0 });
+    // The previous build cached whole compare/PR-list bodies. Prune them while
+    // loading so an upgrade shrinks the 64 MiB file instead of carrying its
+    // dead weight until each URL happens to be re-fetched.
+    store.set(entry.key, {
+      etag: entry.etag,
+      body: pruneCachedBodyForUrl(entry.key, entry.body),
+      usedAt: Number(entry.usedAt) || 0
+    });
   }
   return store;
 }
@@ -998,7 +1020,7 @@ function etagCacheKey(installationKey, url) {
   return `${installationKey} ${url}`;
 }
 
-async function githubRequest(path, { method = "GET", query = {}, body, ownerHint, etag = true, returnHeaders = false } = {}) {
+async function githubRequest(path, { method = "GET", query = {}, body, ownerHint, etag = true, returnHeaders = false, cacheBody } = {}) {
   const effectiveOwnerHint = ownerHint || extractOwnerFromPath(path);
   const { token, installationKey } = await getGitHubToken({ ownerHint: effectiveOwnerHint });
   const url = githubUrl(path, query);
@@ -1028,7 +1050,18 @@ async function githubRequest(path, { method = "GET", query = {}, body, ownerHint
     const sentEtag = headers["if-none-match"];
     const cachedBody = takeCachedConditionalResponse(etagCache, cacheKey, method, response.status, sentEtag);
     if (cachedBody !== null) {
-      return returnHeaders ? { json: cachedBody, headers: null } : cachedBody;
+      // An entry written before the pruning change can still be large. Rewrite
+      // it in place on the next hit so the memory and the next disk save shrink
+      // without waiting for a full refetch.
+      const json = cacheBody ? cacheBody(cachedBody) : cachedBody;
+      if (cacheBody) {
+        const entry = etagCache.get(cacheKey);
+        if (entry) {
+          entry.body = json;
+          scheduleEtagCacheSave();
+        }
+      }
+      return returnHeaders ? { json, headers: null } : json;
     }
     // The entry changed while this request was in flight, so the body GitHub
     // confirmed is gone. Ask once more without a condition for the current one.
@@ -1037,11 +1070,16 @@ async function githubRequest(path, { method = "GET", query = {}, body, ownerHint
   }
 
   const text = await response.text();
-  const json = text ? JSON.parse(text) : null;
+  const raw = text ? JSON.parse(text) : null;
   if (!response.ok) {
-    const message = json?.message || text || `GitHub API returned ${response.status}`;
+    const message = raw?.message || text || `GitHub API returned ${response.status}`;
     throw new HttpError(response.status, message);
   }
+  // The cache is bounded by bytes, and several endpoints return multi-megabyte
+  // bodies whose bulk (compare patches, PR file patches) is never read here.
+  // Transforming before both the store and the return keeps a 200 and a 304
+  // identical to the caller while letting the hot small entries stay resident.
+  const json = cacheBody ? cacheBody(raw) : raw;
   if (useEtag) {
     storeConditionalResponse(etagCache, cacheKey, method, response, json);
   }
@@ -1266,11 +1304,18 @@ function quotaSnapshot(rateLimit) {
   };
 }
 
+// A bucket is only a live reading until its reset. After that the old numbers
+// are history: the next request gets a fresh window, so a background lane that
+// never requests can otherwise stay paused forever against a stale "low".
+function quotaWindowExpired(quota, now = Date.now()) {
+  const resetAt = new Date(quota?.resetAt || 0).getTime();
+  return Number.isFinite(resetAt) && resetAt <= now;
+}
+
 function currentQuotaIsBlocked() {
   const quota = quotaState(snapshotRateLimit(scanMetrics.getStore() || createScanMetrics()));
   if (!quota.blocked) return false;
-  const resetAt = new Date(quota.resetAt || 0).getTime();
-  if (Number.isFinite(resetAt) && resetAt <= Date.now()) return false;
+  if (quotaWindowExpired(quota)) return false;
   const metrics = scanMetrics.getStore();
   if (metrics) metrics.quotaBlockedRequests += 1;
   return true;
@@ -1344,8 +1389,8 @@ async function githubGraphql(query, variables, { ownerHint } = {}) {
   return json;
 }
 
-async function githubRestPage(path, page, perPage = 100, query = {}, ownerHint) {
-  return githubRequest(path, { query: { ...query, per_page: perPage, page }, ownerHint });
+async function githubRestPage(path, page, perPage = 100, query = {}, ownerHint, options = {}) {
+  return githubRequest(path, { query: { ...query, per_page: perPage, page }, ownerHint, ...options });
 }
 
 async function githubRestAll(path, pickItems, perPage = 100, query = {}, ownerHint) {
@@ -2167,6 +2212,105 @@ function buildReviewLinks(repo, branch = "") {
   };
 }
 
+// The ETag cache holds whole response bodies under a 64 MiB budget. A compare
+// response is scored per changed file and includes a full unified diff in
+// `files[].patch`; a single busy repo can return 2-4 MiB for data this dashboard
+// never reads. Those bodies were evicting the 250 KB actions/deployments entries
+// that make a warm scan free (304), so every cycle re-fetched a large slice of
+// the account for full quota. Keep only the fields buildChangeSummary consumes,
+// both when storing and when answering a 304, so both paths look identical.
+function pruneCompareFile(file) {
+  return {
+    filename: file?.filename || "",
+    status: file?.status || "",
+    additions: Number(file?.additions || 0),
+    deletions: Number(file?.deletions || 0),
+    changes: Number(file?.changes || 0),
+    blob_url: file?.blob_url || ""
+  };
+}
+
+function pruneCompareCommit(commit) {
+  return {
+    sha: commit?.sha || "",
+    html_url: commit?.html_url || "",
+    commit: {
+      message: commit?.commit?.message || "",
+      author: {
+        name: commit?.commit?.author?.name || "",
+        date: commit?.commit?.author?.date || ""
+      },
+      committer: {
+        name: commit?.commit?.committer?.name || "",
+        date: commit?.commit?.committer?.date || ""
+      }
+    }
+  };
+}
+
+function pruneCompareBody(compare) {
+  if (!compare || typeof compare !== "object") return compare;
+  return {
+    sha: compare.sha || "",
+    html_url: compare.html_url || "",
+    total_commits: Number(compare.total_commits || 0),
+    stats: {
+      additions: Number(compare.stats?.additions || 0),
+      deletions: Number(compare.stats?.deletions || 0)
+    },
+    files: Array.isArray(compare.files) ? compare.files.map(pruneCompareFile) : [],
+    commits: Array.isArray(compare.commits) ? compare.commits.map(pruneCompareCommit) : []
+  };
+}
+
+// Same idea for the PR files endpoint: buildMergedPullRequestSummary and the
+// deploy-neutral check read names, statuses, counts and blob URLs, never patches.
+function prunePullRequestFiles(files) {
+  if (!Array.isArray(files)) return files;
+  return files.map(pruneCompareFile);
+}
+
+// The traces lane lists 100 closed PRs per repo to find the 10 most recent
+// merged ones. Only a handful of fields reach normalizeMergedPullRequest and
+// buildMergedPullRequestSummary; the rest (body, links, labels, user object)
+// is megabytes of dead weight per repo per cycle.
+function pruneClosedPullRequestList(pulls) {
+  if (!Array.isArray(pulls)) return pulls;
+  return pulls.map((pr) => ({
+    number: pr?.number,
+    title: pr?.title || "",
+    user: pr?.user ? { login: pr.user.login } : null,
+    html_url: pr?.html_url || "",
+    merged_at: pr?.merged_at || null,
+    closed_at: pr?.closed_at || null,
+    changed_files: Number(pr?.changed_files || 0),
+    merge_commit_sha: pr?.merge_commit_sha || null,
+    head: pr?.head ? { sha: pr.head.sha } : null,
+    base: pr?.base ? { ref: pr.base.ref } : null
+  }));
+}
+
+// Cache keys are `${installationKey} ${url}`. Recognise the three expensive
+// bodies on load (and on a 304) so an existing cache shrinks without waiting
+// for each URL to be re-fetched.
+function pruneCachedBodyForUrl(cacheKey, body) {
+  const separator = cacheKey.indexOf(" ");
+  const rawUrl = separator === -1 ? cacheKey : cacheKey.slice(separator + 1);
+  let url;
+  try {
+    url = new URL(rawUrl);
+  } catch {
+    return body;
+  }
+  if (url.host !== "api.github.com") return body;
+  if (/^\/repos\/[^/]+\/[^/]+\/compare\//.test(url.pathname)) return pruneCompareBody(body);
+  if (/^\/repos\/[^/]+\/[^/]+\/pulls\/\d+\/files$/.test(url.pathname)) return prunePullRequestFiles(body);
+  if (/^\/repos\/[^/]+\/[^/]+\/pulls$/.test(url.pathname) && url.searchParams.get("state") === "closed") {
+    return pruneClosedPullRequestList(body);
+  }
+  return body;
+}
+
 function buildChangeSummary(repo, run, changeSet, deployTarget = {}, options = {}) {
   const sha = run?.head_sha || changeSet?.sha || run?.head_commit?.id || "";
   const files = Array.isArray(changeSet?.files) ? changeSet.files : [];
@@ -2233,7 +2377,9 @@ async function fetchWorkflowRunChangeSummary(repo, run, deployTarget, previousRu
   const baseSha = previousRun?.head_sha || previousRun?.head_commit?.id || "";
   if (baseSha && baseSha !== sha) {
     try {
-      const compare = await githubRequest(`/repos/${repo}/compare/${baseSha}...${sha}`);
+      const compare = await githubRequest(`/repos/${repo}/compare/${baseSha}...${sha}`, {
+        cacheBody: pruneCompareBody
+      });
       return buildChangeSummary(repo, run, compare, deployTarget, { source: "compare", baseSha, mergedPullRequests, recentCommits });
     } catch {
       // Fall back to the head commit below.
@@ -2573,6 +2719,34 @@ async function fetchPullRequests({ mode, me, jobs, owners: ownerFilter }) {
     return merged.filter((pr) => allowed.has(String(pr.repo || "").split("/")[0].toLowerCase()));
   }
   return merged;
+}
+
+// The dashboard refresh and the auto-merge loop ask GitHub for the same open
+// pull requests. Auto merge ran its own GraphQL search every 60 seconds, so an
+// idle dashboard still paid for a second full PR scan every minute. The scan
+// writes its result here and auto merge reuses it while it is fresh and scoped
+// to the same mode/owners. Jobs only affect concurrency, not the result.
+let pullRequestSnapshot = null;
+
+function rememberPullRequestSnapshot(options, pullRequests) {
+  pullRequestSnapshot = {
+    mode: options?.mode || "all",
+    owners: Array.isArray(options?.owners) ? [...options.owners] : [],
+    pullRequests: Array.isArray(pullRequests) ? pullRequests : [],
+    at: Date.now()
+  };
+}
+
+function takePullRequestSnapshot(options, { maxAgeMs = AUTO_MERGE_SNAPSHOT_TTL_MS, now = Date.now() } = {}) {
+  if (!pullRequestSnapshot) return null;
+  if (pullRequestSnapshot.mode !== (options?.mode || "all")) return null;
+  if (!sameAutoMergeOwners(pullRequestSnapshot.owners, options?.owners || [])) return null;
+  if (now - pullRequestSnapshot.at > maxAgeMs) return null;
+  return pullRequestSnapshot.pullRequests;
+}
+
+function resetPullRequestSnapshot() {
+  pullRequestSnapshot = null;
 }
 
 // Last successful listing per owner, kept past the cache TTL on purpose. The
@@ -3196,7 +3370,14 @@ async function fetchRepoProductionTargetFromTree(repo, ref = "") {
 async function fetchPullRequestFiles(repo, number) {
   return cachedGithubValue(`pr-files:${repo}:${number}`, MERGED_PR_CACHE_TTL_MS, async () => {
     try {
-      const files = await githubRestPage(`/repos/${repo}/pulls/${number}/files`, 1, 100);
+      const files = await githubRestPage(
+        `/repos/${repo}/pulls/${number}/files`,
+        1,
+        100,
+        {},
+        undefined,
+        { cacheBody: prunePullRequestFiles }
+      );
       return Array.isArray(files) ? files : [];
     } catch {
       return [];
@@ -3205,11 +3386,14 @@ async function fetchPullRequestFiles(repo, number) {
 }
 
 async function fetchMergedPullRequestsFromList(repo) {
-  const pulls = await githubRestPage(`/repos/${repo}/pulls`, 1, 100, {
-    state: "closed",
-    sort: "updated",
-    direction: "desc"
-  });
+  const pulls = await githubRestPage(
+    `/repos/${repo}/pulls`,
+    1,
+    100,
+    { state: "closed", sort: "updated", direction: "desc" },
+    undefined,
+    { cacheBody: pruneClosedPullRequestList }
+  );
   return (Array.isArray(pulls) ? pulls : [])
     .filter((pr) => pr.merged_at)
     .sort((a, b) => String(b.merged_at || "").localeCompare(String(a.merged_at || "")))
@@ -4317,6 +4501,14 @@ async function runDependabotQueueScan({
       : now + DEPENDABOT_CLEANUP_COOLDOWN_MS;
     return null;
   }
+  // Watch is the state the dashboard warns about (remaining < 30%). The queue
+  // scanner fans out over every active repo, so it is the wrong lane to keep at
+  // a 60s beat while the visible refresh has already slowed; let the scheduler
+  // retry at the watch interval instead.
+  if (knownQuota.status === "watch" && (!Number.isFinite(knownResetAt) || knownResetAt > now)) {
+    dependabotCleanupState.lastError = "Dependabot cleanup slowed because GitHub API quota is getting tight.";
+    return null;
+  }
   dependabotCleanupState.running = true;
   dependabotCleanupState.lastError = "";
   try {
@@ -4388,12 +4580,21 @@ function clearDependabotQueueTimer() {
   dependabotCleanupState.timer = null;
 }
 
+function nextDependabotQueueDelay() {
+  const quota = quotaState(snapshotRateLimit(createScanMetrics()));
+  if (quota.blocked && !quotaWindowExpired(quota)) {
+    return Math.max(DEPENDABOT_QUEUE_SCAN_MS, Number(quota.retryAfterSeconds || 0) * 1000);
+  }
+  if (quota.status === "watch" && !quotaWindowExpired(quota)) return DEPENDABOT_WATCH_INTERVAL_MS;
+  return DEPENDABOT_QUEUE_SCAN_MS;
+}
+
 function scheduleDependabotQueueScan(delayMs = 0) {
   if (DEPENDABOT_QUEUE_THRESHOLD <= 0 || dependabotCleanupState.timer) return;
   dependabotCleanupState.timer = setTimeout(async () => {
     dependabotCleanupState.timer = null;
     await runDependabotQueueScan();
-    scheduleDependabotQueueScan(DEPENDABOT_QUEUE_SCAN_MS);
+    scheduleDependabotQueueScan(nextDependabotQueueDelay());
   }, Math.max(0, delayMs));
 }
 
@@ -4928,6 +5129,10 @@ async function buildDashboardData(requestUrl) {
     warnings.push(`Partial scan: ${partialSections.join(", ")} ${cause}; those sections may be incomplete.`);
   }
 
+  // Hand the PR result to the auto-merge loop. The data is already paid for;
+  // letting the next 60s tick search again would be a second full scan.
+  rememberPullRequestSnapshot({ mode, owners }, pullRequests);
+
   return {
     account: me,
     accounts,
@@ -5062,10 +5267,21 @@ function syncAutoMergeFromStatus(pullRequests, options) {
 }
 
 function nextAutoMergeDelay() {
+  const quota = quotaState(snapshotRateLimit(createScanMetrics()));
+  // Blocked is a hard stop: no PR scan and no merge until the window resets.
+  // The merge call itself is a mutation and would fail the same way.
+  if (quota.blocked && !quotaWindowExpired(quota)) {
+    return Math.max(AUTO_MERGE_SCAN_MS, Number(quota.retryAfterSeconds || 0) * 1000);
+  }
+  // Under watch the dashboard is already at >= 420s. Auto merge follows it
+  // rather than scanning against the same bucket every minute; a candidate
+  // whose deadline is sooner still gets serviced, but from the snapshot.
+  const watching = quota.status === "watch" && !quotaWindowExpired(quota);
+  const baseDelay = watching ? AUTO_MERGE_WATCH_INTERVAL_MS : AUTO_MERGE_SCAN_MS;
   const now = Date.now();
   const deadlines = [...autoMergeState.candidates.values()].map((candidate) => candidate.deadline);
-  const nextDeadline = deadlines.length ? Math.max(1000, Math.min(...deadlines) - now) : AUTO_MERGE_SCAN_MS;
-  return Math.min(nextDeadline, AUTO_MERGE_SCAN_MS);
+  const nextDeadline = deadlines.length ? Math.max(1000, Math.min(...deadlines) - now) : baseDelay;
+  return Math.min(nextDeadline, baseDelay);
 }
 
 const REPO_MERGE_METHOD_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
@@ -5190,21 +5406,41 @@ async function runAutoMergeScan() {
   clearAutoMergeTimer();
   if (!autoMergeState.enabled || autoMergeState.running) return;
 
+  const quota = quotaState(snapshotRateLimit(createScanMetrics()));
+  if (currentQuotaIsBlocked()) {
+    autoMergeState.lastError = "Auto merge paused because GitHub API quota is low.";
+    scheduleAutoMergeScan(nextAutoMergeDelay());
+    return;
+  }
+  // A bucket past its reset is history, not a reason to skip the refresh.
+  const watching = quota.status === "watch" && !quotaWindowExpired(quota);
+
   autoMergeState.running = true;
   autoMergeState.lastError = "";
   try {
-    const metrics = createScanMetrics();
-    await scanMetrics.run(metrics, async () => {
-      const me = await getAccount();
-      const pullRequests = await fetchPullRequests({
-        mode: autoMergeState.options.mode,
-        me,
-        jobs: autoMergeState.options.jobs,
-        owners: autoMergeState.options.owners
+    // The dashboard just scanned the same account. Reuse that result instead of
+    // paying for a second PR search one minute later. If no dashboard is open
+    // and quota is merely in watch, skip the refresh rather than add to the
+    // pressure; already-known candidates are still serviced below.
+    let pullRequests = takePullRequestSnapshot(autoMergeState.options);
+    if (!pullRequests && !watching) {
+      const metrics = createScanMetrics();
+      pullRequests = await scanMetrics.run(metrics, async () => {
+        const me = await getAccount();
+        const fetched = await fetchPullRequests({
+          mode: autoMergeState.options.mode,
+          me,
+          jobs: autoMergeState.options.jobs,
+          owners: autoMergeState.options.owners
+        });
+        rememberPullRequestSnapshot(autoMergeState.options, fetched);
+        return fetched;
       });
+    }
+    if (pullRequests) {
       syncAutoMergeCandidates(pullRequests);
-    });
-    autoMergeState.lastScanAt = new Date().toISOString();
+      autoMergeState.lastScanAt = new Date().toISOString();
+    }
 
     const now = Date.now();
     const due = [...autoMergeState.candidates.values()].filter((candidate) => candidate.deadline <= now);
@@ -5763,21 +5999,64 @@ async function sendStatic(req, res) {
   res.end(data);
 }
 
+// One full scan per refresh window, not one per caller. Every /api/status used
+// to build the whole dashboard, so two tabs (or a tab plus a status check)
+// doubled the GitHub traffic while each looked like a normal refresh. The first
+// caller starts the scan; callers that arrive while it runs await the same
+// promise, and callers that arrive within the short TTL get its result.
+const statusScanCache = new Map();
+
+function resetStatusScanCache() {
+  statusScanCache.clear();
+}
+
+async function coalescedStatusScan(key, build, { ttlMs = STATUS_SCAN_COALESCE_MS } = {}) {
+  const now = Date.now();
+  const cached = statusScanCache.get(key);
+  if (cached?.data && now - cached.completedAt < ttlMs) {
+    return { data: cached.data, metrics: cached.metrics, shared: true };
+  }
+  // Only an unfinished scan is joinable. A resolved entry keeps its promise for
+  // the TTL, and joining that after expiry would silently serve stale data.
+  if (cached?.promise && !cached.data) {
+    return cached.promise.then((result) => ({ ...result, shared: true }));
+  }
+  // Drop finished entries whose window has passed. In-flight entries stay.
+  for (const [entryKey, entry] of statusScanCache) {
+    if (entry.data && now - entry.completedAt >= ttlMs) statusScanCache.delete(entryKey);
+  }
+  const metrics = createScanMetrics();
+  const entry = { promise: null, data: null, completedAt: 0, metrics };
+  const promise = Promise.resolve()
+    .then(() => scanMetrics.run(metrics, build))
+    .then((data) => {
+      entry.data = data;
+      entry.completedAt = Date.now();
+      return { data, metrics, shared: false };
+    })
+    .catch((error) => {
+      if (statusScanCache.get(key) === entry) statusScanCache.delete(key);
+      const wrapped = error instanceof Error ? error : new Error(String(error));
+      wrapped.scanMetrics = metrics;
+      throw wrapped;
+    });
+  entry.promise = promise;
+  statusScanCache.set(key, entry);
+  return promise;
+}
+
 const server = http.createServer(async (req, res) => {
   try {
     const requestUrl = new URL(req.url, `http://${req.headers.host}`);
     if (requestUrl.pathname === "/api/status") {
-      const metrics = createScanMetrics();
       try {
-        await scanMetrics.run(metrics, async () => {
-          const data = await buildDashboardData(requestUrl);
-          await sendJson(res, 200, data);
-        });
+        const result = await coalescedStatusScan(requestUrl.search || "", () => buildDashboardData(requestUrl));
+        await sendJson(res, 200, result.data);
       } catch (error) {
         const status = error.status || 500;
         await sendJson(res, status, {
           error: error.message || "Unexpected error",
-          rateLimit: snapshotRateLimit(metrics)
+          rateLimit: snapshotRateLimit(error.scanMetrics || createScanMetrics())
         });
       }
       return;
@@ -5938,6 +6217,10 @@ export {
   deserializeEtagCache,
   pruneEtagCache,
   etagCache,
+  pruneCompareBody,
+  prunePullRequestFiles,
+  pruneClosedPullRequestList,
+  githubRequest,
   bestProductionUrlCandidate,
   buildChangeSummary,
   classifyPullRequest,
@@ -5959,6 +6242,14 @@ export {
   isAutoMergeCandidate,
   autoMergeRejectionFor,
   autoMergeState,
+  runAutoMergeScan,
+  nextAutoMergeDelay,
+  clearAutoMergeTimer,
+  rememberPullRequestSnapshot,
+  takePullRequestSnapshot,
+  resetPullRequestSnapshot,
+  AUTO_MERGE_SNAPSHOT_TTL_MS,
+  AUTO_MERGE_WATCH_INTERVAL_MS,
   mergeBlockReason,
   openPullRequestSearchQuery,
   quotaState,
@@ -5995,6 +6286,9 @@ export {
   resetGithubValueCache,
   createScanMetrics,
   scanMetrics,
+  coalescedStatusScan,
+  resetStatusScanCache,
+  STATUS_SCAN_COALESCE_MS,
   recommendRefresh,
   runOutcome,
   cdRunMatchesPr,
@@ -6040,6 +6334,8 @@ export {
   cleanupDependabotWorkload,
   runDependabotQueueScan,
   resetDependabotCleanupState,
+  nextDependabotQueueDelay,
+  DEPENDABOT_WATCH_INTERVAL_MS,
   dependabotCleanupSnapshot,
   sameAutoMergeOwners,
   dashboardOperator,
