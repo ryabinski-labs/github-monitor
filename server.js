@@ -79,6 +79,7 @@ const PR_SEARCH_GRAPHQL = `
           updatedAt
           isDraft
           mergeable
+          mergeStateStatus
           headRefOid
           baseRefName
           baseRefOid
@@ -155,6 +156,7 @@ const PR_BY_NUMBER_GRAPHQL = `
         updatedAt
         isDraft
         mergeable
+        mergeStateStatus
         headRefOid
         baseRefName
         baseRefOid
@@ -385,6 +387,10 @@ const RUNNING_DEPLOYMENT_STATES = new Set(["queued", "pending", "in_progress"]);
 const SUCCESSFUL_DEPLOYMENT_STATES = new Set(["success"]);
 const AUTO_MERGE_DELAY_MS = 15 * 1000;
 const AUTO_MERGE_SCAN_MS = 60 * 1000;
+// MergeStateStatus values where GitHub still allows the merge. BEHIND and
+// BLOCKED mean branch protection refuses it, DIRTY has conflicts and DRAFT is
+// not ready; CLEAN, HAS_HOOKS and UNSTABLE are mergeable states.
+const AUTO_MERGE_READY_STATES = new Set(["CLEAN", "HAS_HOOKS", "UNSTABLE"]);
 // A dashboard scan already holds the open pull requests auto merge needs. Reuse
 // that snapshot instead of re-running the GraphQL search every minute; it is the
 // expensive half of the loop and it duplicates a scan the browser just paid for.
@@ -2606,6 +2612,7 @@ function classifyPullRequest(pr) {
     isArchived: Boolean(pr.repository.isArchived),
     isDraft: Boolean(pr.isDraft),
     mergeable,
+    mergeStateStatus: pr.mergeStateStatus || "",
     hasConflict,
     headSha: pr.headRefOid || "",
     // baseRefOid can lag behind pushes to the base branch. Cache comparisons
@@ -5690,12 +5697,16 @@ function autoMergeRejectionFor(pr) {
 function isAutoMergeCandidate(pr) {
   if (!pr || pr.isArchived) return false;
   if (mergeBlockReason(pr)) return false;
-  // A clean bill of health means every check finished successfully, the branch
-  // is mergeable, and it already contains the current base. A behind PR would
-  // otherwise count down and then be refused by branch protection.
+  // A clean bill of health means every check finished successfully and the
+  // branch is mergeable. Being behind the base does not block a merge on its
+  // own: repositories without an up-to-date branch rule still let these PRs
+  // merge. `mergeable` alone cannot tell those apart from a branch that
+  // protection marks BEHIND/BLOCKED, so require a mergeable mergeStateStatus
+  // when the scan reports one. If branch protection still refuses the merge,
+  // GitHub's rejection parks the PR until its head commit changes.
   if (pr.checkCount === 0) return false;
   if (pr.mergeable !== "MERGEABLE") return false;
-  if (isBehindBase(pr)) return false;
+  if (pr.mergeStateStatus && !AUTO_MERGE_READY_STATES.has(pr.mergeStateStatus)) return false;
   // A held workflow has not run yet, so the build is not fully healthy even
   // when every completed check passed.
   if (pr.awaitingApprovalCount > 0 || (pr.awaitingApprovalRuns || []).length > 0) return false;

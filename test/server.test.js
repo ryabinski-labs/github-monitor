@@ -324,6 +324,35 @@ test("auto merge only targets passing pull requests with reported checks", () =>
   );
 });
 
+test("auto merge targets out-of-date pull requests GitHub still considers mergeable", () => {
+  const behind = {
+    state: "pass",
+    checkCount: 2,
+    isDraft: false,
+    hasConflict: false,
+    mergeable: "MERGEABLE",
+    mergeStateStatus: "CLEAN",
+    behindBy: 5
+  };
+  assert.equal(isAutoMergeCandidate(behind), true);
+  assert.equal(
+    isAutoMergeCandidate({ ...behind, mergeStateStatus: "HAS_HOOKS" }),
+    true,
+    "a behind branch GitHub accepts through pre-receive hooks is still mergeable"
+  );
+  assert.equal(mergeBlockReason(behind), "", "being behind the base is not itself a merge block");
+  assert.equal(isAutoMergeCandidate({ ...behind, state: "fail" }), false);
+  assert.equal(isAutoMergeCandidate({ ...behind, hasConflict: true, mergeable: "CONFLICTING" }), false);
+  assert.equal(isAutoMergeCandidate({ ...behind, mergeable: "UNKNOWN" }), false);
+  assert.equal(
+    isAutoMergeCandidate({ ...behind, mergeStateStatus: "BEHIND" }),
+    false,
+    "a behind branch that branch protection refuses is not mergeable"
+  );
+  assert.equal(isAutoMergeCandidate({ ...behind, mergeStateStatus: "BLOCKED" }), false);
+  assert.equal(isAutoMergeCandidate({ ...behind, mergeStateStatus: "UNKNOWN" }), false);
+});
+
 test("auto merge uses a merge method the repository allows", () => {
   assert.deepEqual(
     mergeMethodsFromRepo({ allow_merge_commit: true, allow_squash_merge: true, allow_rebase_merge: true }),
