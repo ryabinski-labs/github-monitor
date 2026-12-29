@@ -6,6 +6,7 @@ import { readFile, stat, mkdir, writeFile, rename } from "node:fs/promises";
 import { readFileSync } from "node:fs";
 import { extname, join, normalize } from "node:path";
 import { homedir } from "node:os";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
 const isMain = process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1];
@@ -163,6 +164,7 @@ const PR_BY_NUMBER_GRAPHQL = `
         baseRef { target { oid } }
         headRefName
         headRepository {
+          id
           nameWithOwner
         }
         author {
@@ -451,6 +453,9 @@ const autoMergeState = {
   // keyed by repo/number. They stay out of the countdown until their head SHA
   // changes, so a rejected PR is never retried on every scan.
   rejected: new Map(),
+  // A merged PR disappears from the open list before the next dashboard refresh.
+  // Keep recent cleanup failures available for the notification inbox.
+  branchDeleteFailures: [],
   running: false,
   timer: null,
   lastScanAt: null,
@@ -2677,7 +2682,7 @@ async function fetchPullRequestByNumber(repo, number) {
   }
   const classified = classifyPullRequest(pr);
   await fetchBehindCounts([classified]);
-  return classified;
+  return { ...classified, headRepoId: pr.headRepository?.id };
 }
 
 async function getAccount() {
@@ -5201,6 +5206,9 @@ function autoMergeSnapshot() {
     owners: autoMergeState.options.owners || [],
     lastScanAt: autoMergeState.lastScanAt,
     lastError: autoMergeState.lastError,
+    branchDeleteFailures: autoMergeState.branchDeleteFailures.filter(
+      (failure) => Date.now() - Date.parse(failure.at) < 24 * 60 * 60 * 1000
+    ),
     candidates: [...autoMergeState.candidates.values()]
       .map((candidate) => ({
         repo: candidate.repo,
@@ -5384,7 +5392,7 @@ async function executeMergePullRequest(repo, number, methodValue) {
     try {
       result = await githubRequest(`/repos/${repo}/pulls/${number}/merge`, {
         method: "PUT",
-        body: { merge_method: method }
+        body: { merge_method: method, sha: pr.headSha || undefined }
       });
       used = method;
       break;
@@ -5402,6 +5410,16 @@ async function executeMergePullRequest(repo, number, methodValue) {
     });
   }
   const merged = Boolean(result?.merged);
+  if (merged) {
+    // The next auto-merge scan can reuse this list for three minutes. Retire the
+    // PR even if deleting the branch fails; retrying a merge can't fix cleanup.
+    autoMergeState.candidates.delete(autoMergeKey(pr.repo, pr.number));
+    if (pullRequestSnapshot) {
+      pullRequestSnapshot.pullRequests = pullRequestSnapshot.pullRequests.filter(
+        (row) => row.repo !== pr.repo || row.number !== pr.number
+      );
+    }
+  }
   const branchDelete = merged
     ? await deletePullRequestBranch(pr)
     : { deleted: false, skipped: true, reason: "Pull request was not merged." };
@@ -5466,7 +5484,17 @@ async function runAutoMergeScan() {
       const key = autoMergeKey(candidate.repo, candidate.number);
       autoMergeState.candidates.delete(key);
       try {
-        await executeMergePullRequest(candidate.repo, candidate.number);
+        const { merged, branchDelete, pr } = await executeMergePullRequest(candidate.repo, candidate.number);
+        if (merged && !branchDelete.deleted) {
+          const branch = branchDelete.repo && branchDelete.branch
+            ? `${branchDelete.repo}:${branchDelete.branch}`
+            : "head branch";
+          const message = `${key} merged. Could not delete ${branch}: ${branchDelete.error || branchDelete.reason}`;
+          autoMergeState.lastError = message;
+          autoMergeState.branchDeleteFailures.push({ ...pr, message, at: new Date().toISOString() });
+          if (autoMergeState.branchDeleteFailures.length > 20) autoMergeState.branchDeleteFailures.shift();
+          if (process.env.NODE_ENV !== "test") console.warn(`Auto merge: ${message}`);
+        }
       } catch (error) {
         if (!error.status || error.status >= 500) {
           autoMergeState.candidates.set(key, {
@@ -5763,46 +5791,61 @@ function mergeMethod(value) {
   throw new HttpError(400, "mergeMethod must be merge, squash, or rebase.");
 }
 
-function encodeRefPath(ref) {
-  return String(ref)
-    .split("/")
-    .map((segment) => encodeURIComponent(segment))
-    .join("/");
-}
+// updateRefs checks beforeOid and deletes the ref in one operation. A REST
+// DELETE by name could discard a push made after the merge or between retries.
+const DELETE_MERGED_BRANCH = `
+  mutation DeleteMergedBranch($input: UpdateRefsInput!) {
+    updateRefs(input: $input) { clientMutationId }
+  }
+`;
+const READ_MERGED_BRANCH = `
+  query ReadMergedBranch($id: ID!, $name: String!) {
+    node(id: $id) { ... on Repository { ref(qualifiedName: $name) { target { oid } } } }
+  }
+`;
 
 async function deletePullRequestBranch(pr) {
-  if (!pr.headRepo || !pr.headRefName) {
+  const branch = { repo: pr.headRepo, branch: pr.headRefName };
+  if (!pr.headRepo || !pr.headRepoId || !pr.headRefName || !pr.headSha) {
     return {
+      ...branch,
       deleted: false,
       skipped: true,
-      reason: "Pull request head branch was not available."
+      reason: "Pull request head branch or commit was not available."
     };
   }
 
-  try {
-    await githubRequest(`/repos/${pr.headRepo}/git/refs/heads/${encodeRefPath(pr.headRefName)}`, {
-      method: "DELETE"
-    });
-    return {
-      deleted: true,
-      repo: pr.headRepo,
-      branch: pr.headRefName
-    };
-  } catch (error) {
-    if (error.status === 404) {
-      return {
-        deleted: true,
-        alreadyDeleted: true,
-        repo: pr.headRepo,
-        branch: pr.headRefName
-      };
+  const auth = { ownerHint: pr.headRepo.split("/")[0] };
+  const name = `refs/heads/${pr.headRefName}`;
+  const input = {
+    repositoryId: pr.headRepoId,
+    refUpdates: [{ name, beforeOid: pr.headSha, afterOid: "0".repeat(40) }]
+  };
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const result = await githubGraphql(DELETE_MERGED_BRANCH, { input }, auth);
+      if (!result?.data?.updateRefs) throw new Error("GitHub did not confirm branch deletion.");
+      return { ...branch, deleted: true };
+    } catch (error) {
+      // GitHub can return the same generic error for a moved ref and a ref
+      // already removed by repository settings. Only a readable repository
+      // with an absent ref confirms deletion; a 404 can also mean no access.
+      const read = await githubGraphql(READ_MERGED_BRANCH, { id: pr.headRepoId, name }, auth).catch(() => null);
+      const ref = read?.data?.node?.ref;
+      if (ref === null) return { ...branch, deleted: true, alreadyDeleted: true };
+      if (ref?.target?.oid && ref.target.oid !== pr.headSha) {
+        return { ...branch, deleted: false, skipped: true, reason: "The branch moved after the merge." };
+      }
+      // A gateway outage can return plain text instead of GitHub's JSON.
+      const transient = error.cause || error instanceof SyntaxError ||
+        error.status === 408 || error.status === 409 || error.status >= 500 ||
+        /^Something went wrong while executing your query/i.test(error.message);
+      if (attempt === 0 && transient) {
+        await delay(1000);
+        continue;
+      }
+      return { ...branch, deleted: false, error: error.message };
     }
-    return {
-      deleted: false,
-      repo: pr.headRepo,
-      branch: pr.headRefName,
-      error: error.message
-    };
   }
 }
 
@@ -6273,6 +6316,7 @@ export {
   AUTO_MERGE_SNAPSHOT_TTL_MS,
   AUTO_MERGE_WATCH_INTERVAL_MS,
   mergeBlockReason,
+  deletePullRequestBranch,
   openPullRequestSearchQuery,
   quotaState,
   partialScanCause,

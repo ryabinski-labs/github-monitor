@@ -68,7 +68,7 @@ function pullRequestNode() {
     baseRefOid: "cbc2f7c399af3f2bcd520e2c591e68868bb21666",
     baseRef: { target: { oid: "cbc2f7c399af3f2bcd520e2c591e68868bb21666" } },
     headRefName: "fix/direct-provider-metering",
-    headRepository: { nameWithOwner: REPO },
+    headRepository: { id: "R_head", nameWithOwner: REPO },
     author: { login: "cigan1" },
     repository: { nameWithOwner: REPO, isArchived: false },
     commits: {
@@ -91,7 +91,7 @@ function pullRequestNode() {
   };
 }
 
-test("auto merge merges an out-of-date PR that GitHub still considers mergeable", async () => {
+async function runMerge(t, { merged = true, denyDelete = false } = {}) {
   resetObservedRateBuckets();
   resetGithubValueCache();
   resetPullRequestSnapshot();
@@ -101,6 +101,7 @@ test("auto merge merges an out-of-date PR that GitHub still considers mergeable"
   autoMergeState.options = { mode: "all", jobs: 4, owners: [] };
   autoMergeState.candidates.clear();
   autoMergeState.rejected.clear();
+  autoMergeState.branchDeleteFailures.length = 0;
   autoMergeState.running = false;
   autoMergeState.lastScanAt = null;
   autoMergeState.lastError = "";
@@ -118,15 +119,35 @@ test("auto merge merges an out-of-date PR that GitHub still considers mergeable"
     error: ""
   });
 
-  const realFetch = globalThis.fetch;
+  t.after(() => {
+    autoMergeState.enabled = false;
+    clearAutoMergeTimer();
+    resetPullRequestSnapshot();
+    resetGithubValueCache();
+    resetObservedRateBuckets();
+    autoMergeState.candidates.clear();
+    autoMergeState.rejected.clear();
+    autoMergeState.branchDeleteFailures.length = 0;
+    autoMergeState.lastScanAt = null;
+    autoMergeState.lastError = "";
+  });
   const mergeCalls = [];
+  const deletions = [];
   const graphqlQueries = [];
-  globalThis.fetch = async (url, options = {}) => {
+  t.mock.method(globalThis, "fetch", async (url, options = {}) => {
     const href = String(url);
     const method = (options.method || "GET").toUpperCase();
     if (href === "https://api.github.com/graphql") {
       const body = JSON.parse(options.body);
       graphqlQueries.push(body.query);
+      if (body.query.includes("updateRefs(")) {
+        deletions.push(body.variables.input);
+        if (denyDelete) return Response.json({ errors: [{ message: "Branch is protected" }] });
+        return Response.json({ data: { updateRefs: { clientMutationId: null } } });
+      }
+      if (body.query.includes("ref(qualifiedName:")) {
+        return Response.json({ data: { node: { ref: { target: { oid: pr.headSha } } } } });
+      }
       if (/baseRef\s*\{\s*compare/.test(body.query)) {
         return Response.json({
           data: { pr0: { pullRequest: { baseRef: { compare: { behindBy: 5 } } } } }
@@ -142,36 +163,46 @@ test("auto merge merges an out-of-date PR that GitHub still considers mergeable"
     }
     if (method === "PUT" && href === `https://api.github.com/repos/${REPO}/pulls/${NUMBER}/merge`) {
       mergeCalls.push(JSON.parse(options.body));
-      return Response.json({ merged: true, message: "Pull Request successfully merged" });
-    }
-    if (method === "DELETE" && href.startsWith(`https://api.github.com/repos/${REPO}/git/refs/heads/`)) {
-      return new Response(null, { status: 204 });
+      return Response.json({ merged });
     }
     throw new Error(`unexpected GitHub request: ${method} ${href}`);
-  };
+  });
 
-  try {
-    await runAutoMergeScan();
+  await runAutoMergeScan();
+  return { mergeCalls, deletions, graphqlQueries, pr };
+}
 
-    assert.equal(mergeCalls.length, 1, "the behind PR must be merged, not skipped");
-    assert.equal(mergeCalls[0].merge_method, "merge");
-    assert.ok(
-      graphqlQueries.some((query) => /pullRequest\(number:\s*\$number\)/.test(query)),
-      "the merge must fetch the PR before calling GitHub's merge endpoint"
-    );
-    assert.equal(autoMergeState.rejected.size, 0, "a successful merge must not park the PR as rejected");
-    assert.equal(autoMergeState.candidates.size, 0, "a merged PR leaves the candidate list");
-    assert.equal(autoMergeState.lastError, "");
-  } finally {
-    globalThis.fetch = realFetch;
-    autoMergeState.enabled = false;
-    clearAutoMergeTimer();
-    resetPullRequestSnapshot();
-    resetGithubValueCache();
-    resetObservedRateBuckets();
-    autoMergeState.candidates.clear();
-    autoMergeState.rejected.clear();
-    autoMergeState.lastScanAt = null;
-    autoMergeState.lastError = "";
-  }
+test("auto merge merges an out-of-date PR that GitHub still considers mergeable", async (t) => {
+  const { mergeCalls, deletions, graphqlQueries, pr } = await runMerge(t);
+  assert.deepEqual(mergeCalls, [{ merge_method: "merge", sha: pr.headSha }]);
+  const query = graphqlQueries.find((query) => /pullRequest\(number:\s*\$number\)/.test(query));
+  assert.match(query, /headRepository\s*\{\s*id\b/, "the merge must fetch the head repository ID");
+  assert.deepEqual(deletions, [{
+    repositoryId: "R_head",
+    refUpdates: [{ name: `refs/heads/${pr.headRefName}`, beforeOid: pr.headSha, afterOid: "0".repeat(40) }]
+  }]);
+  assert.equal(autoMergeState.rejected.size, 0, "a successful merge must not park the PR as rejected");
+  assert.equal(autoMergeState.candidates.size, 0, "a merged PR leaves the candidate list");
+  assert.equal(autoMergeState.lastError, "");
+});
+
+test("a failed branch deletion is reported without requeuing a merged PR from the cached scan", async (t) => {
+  const { mergeCalls, deletions, pr } = await runMerge(t, { denyDelete: true });
+  assert.equal(deletions.length, 1, "a policy refusal must not be retried");
+  assert.match(autoMergeState.lastError, /Branch is protected/);
+  assert.ok(autoMergeState.lastError.includes(pr.headRefName));
+  await runAutoMergeScan();
+  assert.equal(mergeCalls.length, 1);
+  assert.equal(autoMergeState.candidates.size, 0);
+  assert.equal(autoMergeState.rejected.size, 0);
+  assert.equal(autoMergeState.branchDeleteFailures.length, 1);
+  assert.equal(autoMergeState.branchDeleteFailures[0].url, pr.url);
+  assert.match(autoMergeState.branchDeleteFailures[0].message, /Branch is protected/);
+});
+
+test("a merge that GitHub did not complete leaves the branch alone", async (t) => {
+  const { mergeCalls, deletions } = await runMerge(t, { merged: false });
+  assert.equal(mergeCalls.length, 1);
+  assert.deepEqual(deletions, []);
+  assert.deepEqual(autoMergeState.branchDeleteFailures, []);
 });

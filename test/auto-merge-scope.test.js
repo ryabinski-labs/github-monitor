@@ -236,6 +236,25 @@ test("a merge GitHub rejected shows a Merge rejected pill with the reason", { sk
   }
 });
 
+test("a failed auto-merge branch deletion alerts once across configuration and status reads", { skip }, async () => {
+  const failure = {
+    repo: "acme/app", number: 7, url: "https://github.com/acme/app/pull/7",
+    message: "acme/app#7 merged. Could not delete acme/app:fix/issue-7: Branch is protected"
+  };
+  const { browser, page } = await loadPage({
+    serverAutoMerge: { enabled: true, configured: true, candidates: [], branchDeleteFailures: [failure] },
+    storedSettings: { autoMerge: true, notifications: false }
+  });
+  try {
+    await page.locator("#inboxToggle").click();
+    const alerts = page.locator(".inbox-item").filter({ hasText: "Branch is protected" });
+    assert.equal(await alerts.count(), 1);
+    assert.match(await alerts.first().innerText(), /acme\/app#7.*fix\/issue-7/);
+  } finally {
+    await browser.close();
+  }
+});
+
 // --- boot ------------------------------------------------------------------------
 
 test("a server with nothing saved boots with auto merge off, still open to a page's scope", async () => {

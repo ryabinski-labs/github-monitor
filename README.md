@@ -159,7 +159,9 @@ flowchart LR
 - **Frontend:** dependency-free HTML/CSS/JavaScript in `public/`.
 - **No storage:** no database, no persisted token. The credential comes from `GITHUB_TOKEN`/`GH_TOKEN`, the `gh` CLI, or a GitHub App at request time.
 
-**Guarded merges.** Merging from the dashboard re-checks the PR server-side first and rejects drafts, conflicts, failing checks, running checks, and no-CI PRs that GitHub doesn't currently report as mergeable. No-CI PRs that *are* mergeable can be merged manually. After a successful merge the server deletes the PR head branch. Auto-merge is **off by default**; when enabled it counts eligible PRs down for 15 seconds — even if the tab isn't active — then runs the same guarded merge. PRs can also be closed from the dashboard regardless of CI state.
+**Guarded merges.** Merging from the dashboard re-checks the PR server-side first and rejects drafts, conflicts, failing checks, running checks, and no-CI PRs that GitHub doesn't currently report as mergeable. No-CI PRs that *are* mergeable can be merged manually. Auto-merge is **off by default**; when enabled it counts eligible PRs down for 15 seconds — even if the tab isn't active — then runs the same guarded merge. PRs can also be closed from the dashboard regardless of CI state.
+
+**Branch cleanup.** After a successful merge, the server asks GitHub to delete the remote head branch only if it still points to the commit that merged. This requires **Contents: write** on the head repository. The server retries a temporary failure once. If cleanup fails or the branch has moved, the dashboard shows the reason in the auto-merge inbox alert or the manual merge confirmation. Local branches stay in your checkout. Run `git fetch --prune origin` to refresh stale `origin/*` references.
 
 > Under a GitHub App, if a target repo has a "Restrict who can push" branch-protection rule on the merge target, the App must be in that rule's allowlist or merges fail with `You're not authorized to push to this branch.` See [docs/github-app-setup.md](docs/github-app-setup.md#step-6--allow-the-app-through-branch-protection-push-restrictions).
 
@@ -245,7 +247,8 @@ GET  /api/health
 - `POST /api/pull-request/update-branch` takes `{ repo, number }` and merges the base branch into the PR's head. It never rebases, so the contributor's head branch is never force-pushed. GitHub's own refusal is passed through verbatim: a branch-protection rule that blocks the App and a fork nobody can push to are different problems.
 
 - The runner endpoint returns only busy self-hosted runners; set `includeRepoRunners=1` to include repo-level runners.
-- Merge requests take JSON like `{"repo":"owner/name","number":123}`. Merge re-checks the PR (see [guarded merges](#how-it-works)) and deletes the head branch on success. Close requires `{"repo":"owner/name","number":123,"reason":"why"}`; a blank reason is rejected, and the reason plus `DASHBOARD_OPERATOR` is posted as a PR comment before the close. Closing still skips CI requirements.
+- Merge requests take JSON like `{"repo":"owner/name","number":123}`. The response reports `merged` and `branchDelete` separately (see [guarded merges](#how-it-works)). `GET /api/auto-merge` includes up to 20 recent `branchDeleteFailures` from the last 24 hours, held in server memory.
+- Close requires `{"repo":"owner/name","number":123,"reason":"why"}`; a blank reason is rejected, and the reason plus `DASHBOARD_OPERATOR` is posted as a PR comment before the close. Closing still skips CI requirements.
 
 ## Security
 

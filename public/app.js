@@ -1231,6 +1231,14 @@ function applyAutoMergeSnapshot(snapshot) {
       String(entry.error || "GitHub rejected the merge.")
     ])
   );
+  for (const failure of snapshot.branchDeleteFailures || []) {
+    sendPopup(
+      "PR merged, check branch cleanup",
+      failure.message,
+      `branch-delete:${mergeKey(failure.repo, failure.number)}`,
+      { url: failure.url, kind: "merge", tone: "warning" }
+    );
+  }
   els.autoMerge.checked = state.autoMerge;
   const switchLabel = els.autoMerge.closest(".switch");
   if (switchLabel) {
@@ -3747,7 +3755,7 @@ async function mergePullRequest(button) {
       ? "Branch deleted."
       : data.branchDelete?.error
       ? `Branch delete failed: ${data.branchDelete.error}`
-      : "Branch delete was skipped.";
+      : data.branchDelete?.reason || "Branch delete was skipped.";
     showToast(
       data.branchDelete?.deleted ? "PR merged" : "PR merged, branch not deleted",
       `${data.pr?.repo || repo} ${data.pr?.numberLabel || `#${number}`}: ${data.pr?.title || title}. ${branchStatus}`
