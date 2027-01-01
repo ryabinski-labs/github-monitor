@@ -20,6 +20,8 @@ This project follows [Semantic Versioning](https://semver.org/) where practical.
 
 ### Fixed
 
+- **`/api/queue` counts queued Dependabot runs when cleanup is enabled.** The monitor previously dismissed them even below the cancellation threshold, so an autoscaler could see an empty queue while jobs waited. Runs now count until they leave GitHub's queue. The cleanup policy and the dashboard's handling of failed runs are unchanged.
+
 - **Auto merge reports branch cleanup failures.** A temporary failure gets one retry. If cleanup still fails, the dashboard inbox shows the branch and reason. A merged PR leaves the cached list of open PRs so it cannot start another countdown from that scan. Both manual and automatic merges now delete the remote branch only if it still points to the merged head commit.
 
 - **Auto merge no longer skips out-of-date PRs that GitHub still considers mergeable.** A behind PR with passing checks, a `MERGEABLE` branch and a mergeable `mergeStateStatus` (`CLEAN`, `HAS_HOOKS` or `UNSTABLE`) now counts down and merges like any other green PR, instead of sitting unmerged in the *Out of date* lane when branch protection does not require an up-to-date branch. A PR that GitHub marks `BEHIND`, `BLOCKED`, `DIRTY`, `DRAFT` or `UNKNOWN` stays out of the countdown. If branch protection refuses the merge anyway, the refusal is parked as *Merge rejected* until the head commit changes.

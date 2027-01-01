@@ -4821,10 +4821,10 @@ async function fetchQueuedRunsForQueue(repo) {
     if (items.length < QUEUE_PAGE_SIZE) break;
     if (page === QUEUE_MAX_PAGES) truncated = true;
   }
-  // Same dismissal rules as the dashboard: a run cleanup is about to cancel, or
-  // one pinned in IGNORED_RUN_URLS, is not demand worth starting a runner for.
-  // Marked rather than dropped, so a consumer can disagree.
-  const runs = markIgnoredRuns(markAutoDismissedDependabotRuns(raw.map((run) => toQueuedRun(run, repo))));
+  // Cleanup may be below threshold, paused, or unable to cancel a run.
+  // Count Dependabot work while GitHub still reports it queued. Only known
+  // stuck runs are excluded from demand.
+  const runs = markIgnoredRuns(raw.map((run) => toQueuedRun(run, repo)));
   return { runs, truncated };
 }
 
