@@ -232,6 +232,7 @@ When repos are skipped, the **Repos** count says how many and why on hover. Set 
 
 ```text
 GET  /api/status?mode=all&includeCd=1&includeRunners=0&includeRepoRunners=0&jobs=4
+GET  /api/queue?mode=all&jobs=4
 GET  /api/runners/status?mode=all&includeRepoRunners=0&jobs=4
 POST /api/pull-request/merge
 POST /api/pull-request/close
@@ -246,6 +247,7 @@ GET  /api/health
 - `mode` is `all`, `owned`, or `mine`.
 - `POST /api/pull-request/update-branch` takes `{ repo, number }` and merges the base branch into the PR's head. It never rebases, so the contributor's head branch is never force-pushed. GitHub's own refusal is passed through verbatim: a branch-protection rule that blocks the App and a fork nobody can push to are different problems.
 
+- `/api/queue` scans all non-archived repositories in scope, including those outside the dashboard's push window. `summary.queuedRuns` counts workflow runs, so one run can represent several jobs. Dependabot runs count while GitHub reports them as queued, even with cleanup enabled. Known stuck runs remain in `queue.runs` with `autoDismissed: true` and are excluded from the count. Check `queue.complete` before scaling down: a partial scan can miss work.
 - The runner endpoint returns only busy self-hosted runners; set `includeRepoRunners=1` to include repo-level runners.
 - Merge requests take JSON like `{"repo":"owner/name","number":123}`. The response reports `merged` and `branchDelete` separately (see [guarded merges](#how-it-works)). `GET /api/auto-merge` includes up to 20 recent `branchDeleteFailures` from the last 24 hours, held in server memory.
 - Close requires `{"repo":"owner/name","number":123,"reason":"why"}`; a blank reason is rejected, and the reason plus `DASHBOARD_OPERATOR` is posted as a PR comment before the close. Closing still skips CI requirements.

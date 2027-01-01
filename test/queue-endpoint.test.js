@@ -1,6 +1,16 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {
+import { once } from "node:events";
+
+// The cleanup policy and ignored URLs are read when the server module loads.
+process.env.DEPENDABOT_QUEUE_THRESHOLD = "10";
+process.env.IGNORED_RUN_URLS = "https://github.com/acme/deps/actions/runs/99";
+process.env.GITHUB_APP_ID = "";
+process.env.GITHUB_APP_PRIVATE_KEY_PATH = "";
+process.env.GITHUB_TOKEN = "test-token";
+
+const {
+  server,
   queueRepoNames,
   toQueuedRun,
   quotaSnapshot,
@@ -13,7 +23,7 @@ import {
   settledScanPass,
   QUEUE_MAX_PAGES,
   QUEUE_PAGE_SIZE
-} from "../server.js";
+} = await import("../server.js");
 
 const HOUR = 60 * 60 * 1000;
 
@@ -96,7 +106,7 @@ test("a sparse run degrades to empty strings rather than undefined", async () =>
   assert.ok(!("runId" in run), "an id-less run omits runId so dedup falls through to url");
 });
 
-test("a Dependabot run is flagged so cleanup's dismissal can be applied to it", async () => {
+test("a queued Dependabot run identifies its actor", async () => {
   const run = toQueuedRun(
     { run_number: 3, actor: { login: "dependabot[bot]" } },
     "acme/deps"
@@ -105,6 +115,55 @@ test("a Dependabot run is flagged so cleanup's dismissal can be applied to it", 
 });
 
 // --- the demand set ----------------------------------------------------------
+
+test("/api/queue counts queued Dependabot work even with cleanup enabled", async (t) => {
+  const request = globalThis.fetch;
+  const bot = { id: 1, status: "queued", actor: { login: "dependabot[bot]" } };
+  const ignored = { id: 99, status: "queued", html_url: process.env.IGNORED_RUN_URLS };
+  const runs = [bot, ignored];
+  const headers = {
+    "x-ratelimit-limit": "5000",
+    "x-ratelimit-remaining": "4900",
+    "x-ratelimit-reset": String(Math.floor(Date.now() / 1000) + 3600)
+  };
+  t.mock.method(globalThis, "fetch", async (url) => {
+    const { pathname, searchParams } = new URL(url);
+    if (pathname === "/user") return Response.json({ login: "acme" }, { headers });
+    if (pathname === "/user/repos") {
+      return Response.json([{ full_name: "acme/deps", owner: { login: "acme" } }], { headers });
+    }
+    if (pathname === "/repos/acme/deps/actions/runs" && searchParams.get("status") === "queued") {
+      return Response.json({ workflow_runs: runs }, { headers });
+    }
+    throw new Error(`Unexpected GitHub request: ${url}`);
+  });
+
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const scan = async () => {
+    const response = await request(`http://127.0.0.1:${server.address().port}/api/queue?mode=owned`);
+    assert.equal(response.status, 200);
+    const data = await response.json();
+    assert.equal(data.queue.complete, true, data.warnings.join("; "));
+    return data;
+  };
+
+  const { queue, summary } = await scan();
+  assert.equal(summary.queuedRuns, 1);
+  assert.equal(summary.reposWithQueue, 1);
+  assert.equal(summary.autoDismissedRuns, 1);
+  const queued = queue.runs.find((run) => run.runId === bot.id);
+  assert.equal(queued.dependabot, true);
+  assert.equal(queued.autoDismissed, undefined);
+  assert.equal(queue.runs.find((run) => run.runId === ignored.id).autoDismissed, true);
+
+  // Crossing the threshold doesn't guarantee that cancellation succeeded.
+  for (let id = 2; id <= 10; id++) runs.push({ id, status: "queued" });
+  assert.equal((await scan()).summary.queuedRuns, 10);
+  runs.shift();
+  assert.equal((await scan()).summary.queuedRuns, 9);
+});
 
 test("only `queued` counts as runner demand", async () => {
   // waiting/requested/pending mean a run is held by a deployment gate, an
