@@ -98,6 +98,46 @@ controls the job. `start` writes `macos/com.ryabinski.github-monitor.plist` to
 changed. launchd starts it with your login session and restarts it after a
 crash or a bare `kill`, at most once a minute.
 
+### Optional local status notices
+
+Run `npm run notify -- --preview` to see what a single scan would send.
+The notifier checks all owners in the dashboard's [scan scope](#scan-scope).
+It reports queued or running CI/CD, active deployments, busy organization
+runners, failing CI/CD and PR merge conflicts. A quiet scan sends nothing.
+An ongoing failure appears again on each check. Server-side automatic
+dismissals apply; a browser's personal dismissals do not.
+
+Delivery is off by default. To opt in, create a trusted executable at
+`~/.config/github-monitor/notify` and give it mode `700`. The notifier
+passes one plain-text message on standard input. The executable gets `HOME`,
+a minimal `PATH` and `GITHUB_MONITOR_NOTICE_ID`, a key for the current
+15-minute window. Have it read its own destination and credentials outside
+the checkout and exit zero only on success. Treat input as text, never as a
+shell command. The notifier makes one delivery attempt with a 90-second timeout.
+
+```sh
+npm run notify                # check once and deliver if there is activity
+npm run notify -- install     # macOS: schedule at minutes 02, 17, 32 and 47
+npm run notify -- status      # check the schedule and last exit code
+npm run notify -- remove      # remove the schedule; keep your delivery script
+```
+
+On macOS a separate per-user LaunchAgent loads at login and runs Node from
+this checkout at the next scheduled minute. Use a trusted checkout and remove
+the schedule before moving it or switching to untrusted code. Configure GitHub
+authentication in `.env` or `gh` because launchd does not load shell profiles.
+On other systems, schedule `node notify.js` with your own scheduler. No
+dashboard process or open browser is required.
+
+Each check uses the configured GitHub credentials for a separate read-only
+scan. It skips auto-merge, reruns, cleanup and the vulnerability audit. It
+uses an independent, Git-ignored conditional request cache in `.cache/`.
+**Privacy:** a notice can include private repository names, workflow and
+environment names, counts, statuses, PR and run numbers, and GitHub links.
+Each section lists at most ten items. Only enable delivery to a recipient
+authorized to see this information. PR titles, job logs, credentials and
+runner names are excluded.
+
 ## Authentication
 
 Pick one path. The server never persists your credential.

@@ -976,6 +976,8 @@ async function saveEtagCacheToDisk(path = ETAG_CACHE_PATH, store = etagCache) {
 
 function scheduleEtagCacheSave() {
   if (!isEtagCacheEnabled()) return;
+  // A one-shot scan flushes once at exit, even if it takes longer than the debounce.
+  if (scanMetrics.getStore()?.deferEtagSave) return;
   etagCacheDirty = true;
   if (etagCacheSaveTimer) return;
   etagCacheSaveTimer = setTimeout(() => {
@@ -3860,7 +3862,7 @@ async function fetchRecentCommits(repo, branch = "") {
   });
 }
 
-async function fetchCdForRepo(repo) {
+async function fetchCdForRepo(repo, { details = true } = {}) {
   // Every await below used to sit in a plain `for...of`, three levels deep:
   // per workflow, then per failed run, then per completed run. On an 89-repo
   // account under mapLimit(repos, 4) that serial chain was ~470 of the 473
@@ -3900,7 +3902,7 @@ async function fetchCdForRepo(repo) {
 
       const failedRows = await mapLimit(selectFailedCdRuns(completedRuns), CD_RUN_JOBS, async (failedRun) => {
         const failedAt = failedRun.updated_at || failedRun.created_at;
-        const failureReason = await failureReasonFor(failedRun);
+        const failureReason = details ? await failureReasonFor(failedRun) : "";
         const supersedingRun = findSupersedingSuccessfulRun(completedRuns, failedRun);
         const resolvedBy = supersedingRun
           ? {
@@ -3930,7 +3932,7 @@ async function fetchCdForRepo(repo) {
       });
       failed.push(...failedRows);
 
-      const finishedRows = await mapLimit(
+      const finishedRows = !details ? [] : await mapLimit(
         [...completedRuns.entries()].filter(([, run]) => isWithinFinishedCdWindow(run.updated_at || run.created_at)),
         CD_RUN_JOBS,
         async ([runIndex, run]) => {
@@ -4018,8 +4020,9 @@ async function fetchCdForRepo(repo) {
 // 10-minute cache. So a CD run started, or finished, elsewhere appears here
 // first; cdRuns below carries it, and observeCdFeed drops the enriched caches on
 // a transition so the finished lane is rebuilt in the same pass.
-async function fetchActionsForRepo(repo) {
-  return cachedGithubValue(`actions:${repo}`, RUNNING_ACTION_CACHE_TTL_MS, async () => {
+async function fetchActionsForRepo(repo, { details = true } = {}) {
+  const key = details ? `actions:${repo}` : `actions-summary:${repo}`;
+  return cachedGithubValue(key, RUNNING_ACTION_CACHE_TTL_MS, async () => {
     try {
       const json = await githubRequest(`/repos/${repo}/actions/runs`, { query: { per_page: 20 } });
       const runs = json?.workflow_runs || [];
@@ -4076,7 +4079,7 @@ async function fetchActionsForRepo(repo) {
         title: run.display_title || run.name || "",
         url: run.html_url || "",
         runAttempt: Number(run.run_attempt) || 1,
-        failureReason: await fetchWorkflowRunFailureReason(repo, run)
+        failureReason: details ? await fetchWorkflowRunFailureReason(repo, run) : ""
       }));
       return {
         failed: markIgnoredRuns(markAutoDismissedCancelledRuns(failed)),
@@ -4995,7 +4998,15 @@ async function buildQueueData(requestUrl, deadlineAt) {
   };
 }
 
-async function buildDashboardData(requestUrl) {
+// Only the local notifier selects this mode. A notification must never submit
+// a rerun, change merge candidates or feed the background merge loop.
+function scanNotificationStatus() {
+  const url = new URL("http://localhost/api/status?mode=all&includeCd=1&includeRunners=1");
+  const metrics = { ...createScanMetrics(), deferEtagSave: true };
+  return scanMetrics.run(metrics, () => buildDashboardData(url, { notification: true }));
+}
+
+async function buildDashboardData(requestUrl, { notification = false } = {}) {
   const params = requestUrl.searchParams;
   const mode = normalizeMode(params.get("mode"));
   const jobs = parseJobs(params.get("jobs"));
@@ -5008,8 +5019,10 @@ async function buildDashboardData(requestUrl) {
   // Start the security pass before the PR search so its fan-out overlaps the
   // rest of the scan. It has its own cache and deadline; a cold or denied pass
   // can only make the view partial, never fail the dashboard.
-  const dependabotPromise = scanDependabotAlerts({ me, owners, jobs })
-    .catch((error) => emptyDependabotSnapshot({ error: dependabotUncheckedReason(error) }));
+  const dependabotPromise = notification
+    ? emptyDependabotSnapshot()
+    : scanDependabotAlerts({ me, owners, jobs })
+        .catch((error) => emptyDependabotSnapshot({ error: dependabotUncheckedReason(error) }));
   let pullRequests = await fetchPullRequests({ mode, me, jobs, owners });
   let repos = [];
   let failedCd = [];
@@ -5041,9 +5054,10 @@ async function buildDashboardData(requestUrl) {
   // small; CD and deployments still fan out together.
   if (repos.length) {
     const wantCd = Boolean(includeCd);
-    const actionGroups = await mapLimit(repos, jobs, fetchActionsForRepo);
+    const options = { details: !notification };
+    const actionGroups = await mapLimit(repos, jobs, (repo) => fetchActionsForRepo(repo, options));
     const [cdOutcome, deploymentOutcome] = await Promise.all([
-      wantCd ? settledScanPass(repos, jobs, fetchCdForRepo, () => ({ failed: [], finished: [], running: [] })) : null,
+      wantCd ? settledScanPass(repos, jobs, (repo) => fetchCdForRepo(repo, options), () => ({ failed: [], finished: [], running: [] })) : null,
       wantCd ? settledScanPass(repos, jobs, fetchRunningDeploymentsForRepo, () => []) : null
     ]);
 
@@ -5074,6 +5088,10 @@ async function buildDashboardData(requestUrl) {
         .filter((run) => !run.resolvedBy);
       finishedCd = uniqueBy(cdGroups.flatMap((group) => group.finished), (run) => run.url || JSON.stringify(run));
       runningCd = uniqueBy(runningByRepo.flat(), (run) => run.url || JSON.stringify(run));
+      if (notification) {
+        failedCd = markIgnoredRuns(failedCd);
+        runningCd = markIgnoredRuns(runningCd);
+      }
     }
 
     if (deploymentOutcome) {
@@ -5087,7 +5105,7 @@ async function buildDashboardData(requestUrl) {
 
   if (includeRunners) {
     busyRunners = await fetchBusyRunners({ includeRepoRunners, repos, pullRequests, mode, me, jobs, owners });
-    busyRunners = await attachBusyRunnerJobs(busyRunners, [...runningActions, ...runningCd], jobs);
+    if (!notification) busyRunners = await attachBusyRunnerJobs(busyRunners, [...runningActions, ...runningCd], jobs);
   }
 
   if (includeTraces && repos.length) {
@@ -5104,9 +5122,11 @@ async function buildDashboardData(requestUrl) {
     traces = buildPipelineTraces({ pullRequests, includeCd });
   }
 
-  ({ failedActions, failedCd, pullRequests } = await applyAutoRerun({ failedActions, failedCd, pullRequests }));
+  if (!notification) {
+    ({ failedActions, failedCd, pullRequests } = await applyAutoRerun({ failedActions, failedCd, pullRequests }));
+    syncAutoMergeFromStatus(pullRequests, { mode, jobs, owners });
+  }
   const prGroups = groupPullRequests(pullRequests);
-  syncAutoMergeFromStatus(pullRequests, { mode, jobs, owners });
   const accounts = await allOwners(me);
   const dependabot = await dependabotPromise;
   if (dependabot.error || dependabot.checking) degraded.add("dependabot");
@@ -5154,7 +5174,7 @@ async function buildDashboardData(requestUrl) {
 
   // Hand the PR result to the auto-merge loop. The data is already paid for;
   // letting the next 60s tick search again would be a second full scan.
-  rememberPullRequestSnapshot({ mode, owners }, pullRequests);
+  if (!notification) rememberPullRequestSnapshot({ mode, owners }, pullRequests);
 
   return {
     account: me,
@@ -6257,6 +6277,7 @@ if (isMain) {
 
 export {
   SECURITY_HEADERS,
+  scanNotificationStatus,
   settledScanPass,
   parseJobs,
   DEFAULT_SCAN_JOBS,

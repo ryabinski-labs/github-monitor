@@ -32,12 +32,15 @@
   "files": [
     "public/",
     "server.js",
+    "notify.js",
+    "macos/notify.js",
     "start.sh"
   ],
   "scripts": {
     "start": "node server.js",
+    "notify": "node notify.js",
     "dev": "./start.sh",
-    "check": "node --check server.js && node --check public/app.js && node --check public/theme.js",
+    "check": "node --check server.js && node --check notify.js && node --check macos/notify.js && node --check public/app.js && node --check public/theme.js",
     "test": "NODE_ENV=test node --test && npm run check"
   },
   "engines": {
